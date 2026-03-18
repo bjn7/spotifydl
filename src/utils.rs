@@ -38,8 +38,16 @@ pub fn build_search_query(metadata: &Track) -> String {
 
 pub fn get_base_dir() -> PathBuf {
     let user_dirs = UserDirs::new().expect("Could not determine user directories");
-    let music_dir = user_dirs.audio_dir().expect("No audio directory found");
-    music_dir.to_path_buf()
+    
+    match user_dirs.audio_dir() {
+        Some(dir) => dir.to_path_buf(),
+        None => {
+            // Fallback to creating a ~/Music directory if none is configured
+            let fallback = user_dirs.home_dir().join("Music");
+            std::fs::create_dir_all(&fallback).expect("Failed to create fallback Music directory");
+            fallback
+        }
+    }
 }
 
 const BASE62_CHARSET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
