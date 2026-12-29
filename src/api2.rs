@@ -50,7 +50,7 @@ impl Api {
         &mut self,
         playlist_id: &str,
         semaphore: Arc<Semaphore>,
-    ) -> anyhow::Result<Vec<Track>> {
+    ) -> anyhow::Result<(String, Vec<Track>)> {
         let client = Client::new();
         let resp = client
             .get(format!(
@@ -63,6 +63,12 @@ impl Api {
             .error_for_status()?
             .json::<Playlist>()
             .await?;
+
+        let playlist_name = resp
+            .attributes
+            .and_then(|attrs| attrs.name)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| playlist_id.to_string());
 
         let track_ids = resp
             .contents
@@ -120,7 +126,7 @@ impl Api {
                 }
             })
             .collect::<Vec<_>>();
-        Ok(tracks)
+        Ok((playlist_name, tracks))
     }
 
     pub async fn get_track(&mut self, track_id: &str) -> anyhow::Result<Track> {
@@ -171,7 +177,15 @@ impl From<ResponseTrack> for Track {
 #[allow(unused)]
 pub struct Playlist {
     pub length: u32,
+    #[serde(default)]
+    pub attributes: Option<PlaylistAttributes>,
     pub contents: Contents,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PlaylistAttributes {
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

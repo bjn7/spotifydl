@@ -3,7 +3,7 @@ mod download;
 mod oauth;
 mod totp;
 mod utils;
-use crate::utils::build_search_query;
+use crate::utils::{build_search_query, get_base_dir, sanitize_filename};
 use crate::{api2::Api, download::download_tracks};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -70,7 +70,7 @@ async fn main() -> ExitCode {
             .unwrap(),
     );
 
-    let tracks = if let Some(pos) = link.find("/playlist/") {
+    let (output_dir, tracks) = if let Some(pos) = link.find("/playlist/") {
         let playlist_id = link[pos + "/playlist/".len()..]
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric())
@@ -86,7 +86,10 @@ async fn main() -> ExitCode {
             .get_playlist(&playlist_id, fetching_permit)
             .await
         {
-            Ok(tracks) => tracks,
+            Ok((playlist_name, tracks)) => {
+                let dir = get_base_dir().join(sanitize_filename(&playlist_name));
+                (dir, tracks)
+            }
             Err(e) => {
                 spinner.finish_and_clear();
                 eprintln!(
@@ -109,7 +112,7 @@ async fn main() -> ExitCode {
 
         spinner.set_message("Resolving tracks".yellow().to_string());
         match spotify_api.get_track(&track_id).await {
-            Ok(tracks) => vec![tracks],
+            Ok(tracks) => (get_base_dir(), vec![tracks]),
             Err(e) => {
                 spinner.finish_and_clear();
                 eprintln!("Failed to get track : {}.", e);
@@ -125,6 +128,15 @@ async fn main() -> ExitCode {
     if tracks.is_empty() {
         spinner.finish_and_clear();
         eprintln!("No tracks found.");
+        return ExitCode::FAILURE;
+    }
+
+    if let Err(e) = tokio::fs::create_dir_all(&output_dir).await {
+        spinner.finish_and_clear();
+        eprintln!(
+            "Failed to create output directory \"{}\": {e}",
+            output_dir.display()
+        );
         return ExitCode::FAILURE;
     }
 
@@ -206,7 +218,7 @@ async fn main() -> ExitCode {
     }
 
     let semaphore = Arc::new(Semaphore::new(3)); //downloads are permited concurrently.
-    if let Err(e) = download_tracks(mode, audio_streams, semaphore, ffmpeg).await {
+    if let Err(e) = download_tracks(mode, audio_streams, semaphore, ffmpeg, output_dir).await {
         eprintln!("Failed to download tracks: {e}");
         return ExitCode::FAILURE;
     }

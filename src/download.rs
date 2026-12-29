@@ -1,4 +1,8 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use id3::{
     Frame, Tag, TagLike,
@@ -16,20 +20,18 @@ use tokio::{
     sync::{Mutex, Semaphore, mpsc},
 };
 
-use crate::{
-    Mode,
-    api2::Track,
-    utils::{get_base_dir, sanitize_filename},
-};
+use crate::{Mode, api2::Track, utils::sanitize_filename};
 
 pub async fn download_tracks(
     mode: Mode,
     audio_streams: Vec<(String, Track)>,
     semaphore: Arc<Semaphore>,
     ffmpeg: Arc<PathBuf>,
+    output_dir: PathBuf,
 ) -> anyhow::Result<()> {
     let mp = Arc::new(Mutex::new(MultiProgress::new()));
     let client = reqwest::Client::new();
+    let output_dir = Arc::new(output_dir);
     let mut handles = Vec::new();
 
     for (stream, track) in audio_streams {
@@ -37,6 +39,7 @@ pub async fn download_tracks(
         let ffmpeg = Arc::clone(&ffmpeg);
         let mp = Arc::clone(&mp);
         let client = client.clone();
+        let output_dir = Arc::clone(&output_dir);
         let mode = mode.clone();
         let handle = tokio::spawn(async move {
             let _permit = semaphore
@@ -147,7 +150,7 @@ pub async fn download_tracks(
             let mut ffmpeg_stdin = ffmpeg_cmd.stdin.take().expect("Failed to open stdin");
             let mut ffmpeg_stdout = ffmpeg_cmd.stdout.take().expect("Failed to open stdout");
 
-            let track_path = get_base_dir().join(format!("{file_stem}.mp3"));
+            let track_path = output_dir.join(format!("{file_stem}.mp3"));
             let mut file = File::create(&track_path).await?;
 
             let copy_handle = tokio::spawn(async move {
@@ -187,7 +190,8 @@ pub async fn download_tracks(
                     return Err(anyhow::anyhow!("ffmpeg exited with status: {status}"));
                 }
 
-                let mut id3_headers = build_metadata(&client, mode, &track, &file_stem).await?;
+                let mut id3_headers =
+                    build_metadata(&client, mode, &track, &file_stem, &output_dir).await?;
                 id3_headers.add_frame(id3::frame::ExtendedText {
                     description: "TotalBytes".into(),
                     value: total_size.to_string(),
@@ -239,6 +243,7 @@ async fn build_metadata(
     mode: Mode,
     track: &Track,
     file_stem: &str,
+    base_path: &Path,
 ) -> anyhow::Result<Tag> {
     let mut tag = Tag::new();
     let artist_name = track
@@ -275,7 +280,6 @@ async fn build_metadata(
         None => "image/jpeg".to_owned(), // fallback if header missing
     };
     let cover_bytes = image_response.bytes().await?.to_vec();
-    let base_path = get_base_dir();
     if let Mode::Embedded | Mode::Both = mode {
         // Embed cover into MP3
         tag.add_frame(Picture {
