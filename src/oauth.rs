@@ -19,7 +19,7 @@ use crate::totp::totp;
 use crate::utils::get_base_dir;
 
 const CLIENT_ID: &str = "d8a5ed958d274c2e8ee717e6a4b0971d";
-const REDIRECT_URI: &str = "https://127.0.0.1:3000/callback";
+const REDIRECT_URI: &str = "http://127.0.0.1:8889/callback";
 const SCOPES: &str = "";
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -93,12 +93,12 @@ impl Oauth {
     }
 
     fn has_token_expired(&self) -> bool {
-        Self::get_expire_timestamp(0) > self.expires_in
+        Self::get_expire_timestamp(0) >= self.expires_in
     }
 
     async fn save_to_file(&self) -> Result<()> {
         let file_path = get_base_dir().join(OAUTH_FILE_NAME);
-        let json = serde_json::to_string(&self).unwrap();
+        let json = serde_json::to_string(&self)?;
         let mut file = fs::File::create(file_path).await?;
         file.write_all(json.as_bytes()).await?;
         Ok(())
@@ -123,12 +123,22 @@ impl Oauth {
             .post("https://accounts.spotify.com/api/token")
             .form(&params)
             .send()
-            .await?;
+            .await?
+            .error_for_status()?;
 
-        let data: Oauth = response.json().await?;
+        #[derive(Deserialize)]
+        struct RefreshTokenResponse {
+            access_token: String,
+            expires_in: u64,
+            refresh_token: Option<String>,
+        }
+
+        let data: RefreshTokenResponse = response.json().await?;
         self.access_token = data.access_token;
         self.expires_in = Oauth::get_expire_timestamp(data.expires_in);
-        self.refresh_token = data.refresh_token;
+        if let Some(refresh_token) = data.refresh_token {
+            self.refresh_token = refresh_token;
+        }
 
         self.save_to_file().await?;
         Ok(())
@@ -219,7 +229,8 @@ async fn exchange_code_for_token(code: &str, pkce_verifier: &str) -> Result<Oaut
         .post("https://accounts.spotify.com/api/token")
         .form(&params)
         .send()
-        .await?;
+        .await?
+        .error_for_status()?;
 
     Ok(response.json().await?)
 }
@@ -240,7 +251,11 @@ impl InternalOauth {
         let totp_code = totp();
         let oauth = reqwest::get(format!(
             "https://open.spotify.com/api/token?reason=init&productType=web-player&totp={totp_code}&totpServer={totp_code}&totpVer=61",
-        )).await?.json::<InternalOauth>().await?;
+        ))
+        .await?
+        .error_for_status()?
+        .json::<InternalOauth>()
+        .await?;
         Ok(oauth)
     }
     pub async fn get_access_token(&mut self) -> Result<&String> {
@@ -249,14 +264,18 @@ impl InternalOauth {
             .expect("Invalid system time.")
             .as_millis();
 
-        if now > self.expires_at {
+        if now >= self.expires_at {
             let totp_code = totp();
             let url = format!(
                 "https://open.spotify.com/api/token?reason=init&productType=web-player&totp={totp}&totpServer={totp}&totpVer=61",
                 totp = totp_code
             );
 
-            let refreshed = reqwest::get(url).await?.json::<InternalOauth>().await?;
+            let refreshed = reqwest::get(url)
+                .await?
+                .error_for_status()?
+                .json::<InternalOauth>()
+                .await?;
             self.access_token = refreshed.access_token;
             self.client_id = refreshed.client_id;
             self.expires_at = refreshed.expires_at;

@@ -20,7 +20,7 @@ hmac = "0.12.1"
 id3 = { version = "1.16.4", features = ["tokio"] }
 indicatif = "0.18.4"
 rand = "0.10.0"
-reqwest = { version = "0.13.2", features = ["form", "json"] }
+reqwest = { version = "0.13.2", features = ["form", "json", "query"] }
 serde = { version = "1.0.228", features = ["serde_derive"] }
 serde_json = "1.0.149"
 sha1 = "0.10.6"

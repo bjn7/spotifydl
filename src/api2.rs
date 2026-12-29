@@ -50,7 +50,7 @@ impl Api {
         &mut self,
         playlist_id: &str,
         semaphore: Arc<Semaphore>,
-    ) -> anyhow::Result<Vec<Track>> {
+    ) -> anyhow::Result<(String, Vec<Track>)> {
         let client = Client::new();
         let resp = client
             .get(format!(
@@ -60,8 +60,15 @@ impl Api {
             .bearer_auth(self.0.get_access_token().await?)
             .send()
             .await?
+            .error_for_status()?
             .json::<Playlist>()
             .await?;
+
+        let playlist_name = resp
+            .attributes
+            .and_then(|attrs| attrs.name)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| playlist_id.to_string());
 
         let track_ids = resp
             .contents
@@ -76,22 +83,27 @@ impl Api {
             .collect::<Vec<_>>();
 
         // A token is valid for an hour so, it shouldn't go expire in the middle of fetching metadata
-        let access_token = Arc::new(self.0.get_access_token().await.unwrap().clone());
+        let access_token = Arc::new(self.0.get_access_token().await?.clone());
         let track_fut = track_ids.into_iter().map(|track_id| {
+            let client = client.clone();
             let semaphore = Arc::clone(&semaphore);
             let access_token = Arc::clone(&access_token);
             tokio::spawn(async move {
-                let _permit = semaphore.acquire().await.unwrap();
-                let track_id = base62_to_hex(&track_id).unwrap();
+                let _permit = semaphore
+                    .acquire()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Semaphore closed"))?;
+                let track_id = base62_to_hex(&track_id)?;
 
-                let track: Track = Client::new()
+                let track: Track = client
                     .get(format!(
                         "https://spclient.wg.spotify.com/metadata/4/track/{track_id}"
                     ))
                     .header(ACCEPT, "application/json")
-                    .bearer_auth(access_token)
+                    .bearer_auth(access_token.as_str())
                     .send()
                     .await?
+                    .error_for_status()?
                     .json::<ResponseTrack>()
                     .await?
                     .into();
@@ -104,8 +116,8 @@ impl Api {
             .into_iter()
             .filter_map(|handle_result| match handle_result {
                 Ok(Ok(track)) => Some(track),
-                Ok(Err(_)) => {
-                    eprintln!("{}", "Failed to fetch track, skipping...".red());
+                Ok(Err(e)) => {
+                    eprintln!("{} ({e})", "Failed to fetch track, skipping...".red());
                     None
                 }
                 Err(_) => {
@@ -114,12 +126,12 @@ impl Api {
                 }
             })
             .collect::<Vec<_>>();
-        Ok(tracks)
+        Ok((playlist_name, tracks))
     }
 
     pub async fn get_track(&mut self, track_id: &str) -> anyhow::Result<Track> {
         let client = Client::new();
-        let track_id = base62_to_hex(track_id).unwrap();
+        let track_id = base62_to_hex(track_id)?;
         let url = format!("https://spclient.wg.spotify.com/metadata/4/track/{track_id}",);
 
         Ok(client
@@ -128,6 +140,7 @@ impl Api {
             .bearer_auth(self.0.get_access_token().await?)
             .send()
             .await?
+            .error_for_status()?
             .json::<ResponseTrack>()
             .await?
             .into())
@@ -143,12 +156,16 @@ impl From<ResponseTrack> for Track {
                 .artist
                 .into_iter()
                 .map(|a| SpotifyArtist {
-                    id: hex_to_base62(&a.gid).unwrap(),
+                    id: hex_to_base62(&a.gid).unwrap_or_default(),
                     name: a.name,
                 })
                 .collect(),
             album_name: value.album.name,
-            image_url: Api::select_image(&value.album.cover_group.image),
+            image_url: value
+                .album
+                .cover_group
+                .as_ref()
+                .and_then(|cg| Api::select_image(&cg.image)),
             duration_ms: value.duration,
             track_number: value.number,
             explicit: value.explicit,
@@ -160,7 +177,15 @@ impl From<ResponseTrack> for Track {
 #[allow(unused)]
 pub struct Playlist {
     pub length: u32,
+    #[serde(default)]
+    pub attributes: Option<PlaylistAttributes>,
     pub contents: Contents,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PlaylistAttributes {
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -182,8 +207,11 @@ pub struct ResponseTrack {
     pub gid: String,
     pub name: String,
     pub album: Album,
+    #[serde(default)]
     pub artist: Vec<Artist>,
+    #[serde(default)]
     pub number: u32,
+    #[serde(default)]
     pub duration: u32,
     #[serde(default)]
     pub explicit: bool,
@@ -194,10 +222,14 @@ pub struct ResponseTrack {
 pub struct Album {
     pub gid: String,
     pub name: String,
+    #[serde(default)]
     pub artist: Vec<Artist>,
+    #[serde(default)]
     pub label: String,
-    pub date: Date,
-    pub cover_group: CoverGroup,
+    #[serde(default)]
+    pub date: Option<Date>,
+    #[serde(default)]
+    pub cover_group: Option<CoverGroup>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -207,6 +239,8 @@ pub struct Artist {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(default)]
+#[derive(Default)]
 pub struct Date {
     pub year: u32,
     pub month: u32,
@@ -215,11 +249,13 @@ pub struct Date {
 
 #[derive(Debug, Deserialize)]
 pub struct CoverGroup {
+    #[serde(default)]
     pub image: Vec<Image>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Image {
     pub file_id: String,
+    #[serde(default)]
     pub width: u32,
 }
