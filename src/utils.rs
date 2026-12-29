@@ -3,7 +3,12 @@ use directories::UserDirs;
 use std::path::PathBuf;
 
 pub fn build_search_query(metadata: &Track) -> String {
-    let collaborator_artist = if metadata.artists.len() > 2 {
+    let primary_artist = metadata
+        .artists
+        .first()
+        .map(|a| a.name.as_str())
+        .unwrap_or("");
+    let collaborator_artist = if metadata.artists.len() > 1 {
         let joined = metadata
             .artists
             .iter()
@@ -11,13 +16,13 @@ pub fn build_search_query(metadata: &Track) -> String {
             .map(|a| a.name.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        format!("ft {}", joined)
+        format!(" ft {}", joined)
     } else {
         String::new()
     };
     format!(
-        "ytsearch1:{} {} {}",
-        metadata.artists[0].name, metadata.name, collaborator_artist
+        "ytsearch1:{} {}{}",
+        primary_artist, metadata.name, collaborator_artist
     )
 }
 
@@ -38,15 +43,31 @@ pub fn build_search_query(metadata: &Track) -> String {
 
 pub fn get_base_dir() -> PathBuf {
     let user_dirs = UserDirs::new().expect("Could not determine user directories");
-    
-    match user_dirs.audio_dir() {
+
+    let dir = match user_dirs.audio_dir() {
         Some(dir) => dir.to_path_buf(),
-        None => {
-            // Fallback to creating a ~/Music directory if none is configured
-            let fallback = user_dirs.home_dir().join("Music");
-            std::fs::create_dir_all(&fallback).expect("Failed to create fallback Music directory");
-            fallback
-        }
+        None => user_dirs.home_dir().join("Music"),
+    };
+    std::fs::create_dir_all(&dir).expect("Failed to create Music directory");
+    dir
+}
+
+pub fn sanitize_filename(name: &str) -> String {
+    let sanitized: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches(|c: char| c == ' ' || c == '.');
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -69,7 +90,7 @@ pub fn base62_to_hex(base62: &str) -> anyhow::Result<String> {
 }
 
 pub fn hex_to_base62(hex: &str) -> Result<String, String> {
-    let mut num = u128::from_str_radix(hex, 16).unwrap();
+    let mut num = u128::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
     let mut result = Vec::new();
 
     while num > 0 {
