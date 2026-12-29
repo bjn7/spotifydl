@@ -16,7 +16,11 @@ use tokio::{
     sync::{Mutex, Semaphore, mpsc},
 };
 
-use crate::{Mode, api2::Track, utils::get_base_dir};
+use crate::{
+    Mode,
+    api2::Track,
+    utils::{get_base_dir, sanitize_filename},
+};
 
 pub async fn download_tracks(
     mode: Mode,
@@ -25,22 +29,34 @@ pub async fn download_tracks(
     ffmpeg: Arc<PathBuf>,
 ) -> anyhow::Result<()> {
     let mp = Arc::new(Mutex::new(MultiProgress::new()));
+    let client = reqwest::Client::new();
     let mut handles = Vec::new();
 
     for (stream, track) in audio_streams {
         let semaphore = Arc::clone(&semaphore);
         let ffmpeg = Arc::clone(&ffmpeg);
         let mp = Arc::clone(&mp);
+        let client = client.clone();
         let mode = mode.clone();
         let handle = tokio::spawn(async move {
-            let _permit = semaphore.acquire().await.unwrap();
+            let _permit = semaphore
+                .acquire()
+                .await
+                .map_err(|_| anyhow::anyhow!("Download semaphore closed"))?;
+            let artist_name = track
+                .artists
+                .first()
+                .map(|a| a.name.as_str())
+                .unwrap_or("Unknown Artist");
+            let file_stem = sanitize_filename(&format!("{} - {}", track.name, artist_name));
+
             let pb = { mp.lock().await.add(ProgressBar::new(0)) };
             pb.set_style(ProgressStyle::with_template(
                 "{msg:48} [{bar:30.cyan/blue}] {bytes}/{total_bytes} ({eta})",
             )?);
-            pb.set_message(format!("{} - {}", track.name, track.artists[0].name));
-            let client = reqwest::Client::new();
-            let res = client.head(&stream).send().await?;
+            pb.set_message(format!("{} - {}", track.name, artist_name));
+
+            let res = client.head(&stream).send().await?.error_for_status()?;
             let total_size = res
                 .headers()
                 .get(reqwest::header::CONTENT_LENGTH)
@@ -48,89 +64,154 @@ pub async fn download_tracks(
                 .to_str()?
                 .parse::<u64>()?;
 
+            if total_size == 0 {
+                pb.finish_and_clear();
+                mp.lock().await.remove(&pb);
+                return Err(anyhow::anyhow!("Empty audio stream"));
+            }
+
             pb.set_length(total_size);
 
-            let chunk_size: usize = 1024 * 512; // 512 KiB => 0.5mib
-            let mut chunk_map: HashMap<usize, Vec<u8>> = HashMap::new();
+            let chunk_size: u64 = 1024 * 512; // 512 KiB => 0.5mib
+            let mut chunk_map: HashMap<u64, Vec<u8>> = HashMap::new();
 
-            let (tx, mut rx) = mpsc::channel::<(usize, Vec<u8>)>(16);
+            let (tx, mut rx) = mpsc::channel::<anyhow::Result<(u64, Vec<u8>)>>(16);
+            let chunk_semaphore = Arc::new(Semaphore::new(6));
             let stream = Arc::new(stream);
 
-            for start_byte in (0..total_size).step_by(chunk_size) {
+            let mut start_byte: u64 = 0;
+            while start_byte < total_size {
                 let client = client.clone();
                 let tx = tx.clone();
                 let url = Arc::clone(&stream);
-
-                let end_byte = std::cmp::min(
-                    start_byte as usize + chunk_size - 1,
-                    total_size as usize - 1,
-                );
+                let chunk_semaphore = Arc::clone(&chunk_semaphore);
+                let end_byte = std::cmp::min(start_byte + chunk_size - 1, total_size - 1);
+                let expected_len = end_byte - start_byte + 1;
 
                 tokio::spawn(async move {
-                    let chunk_res = client
-                        .get(url.as_str())
-                        .header(header::RANGE, format!("bytes={}-{}", start_byte, end_byte))
-                        .send()
-                        .await?;
-                    let bytes = chunk_res.bytes().await?.to_vec();
-                    tx.send((start_byte as usize, bytes)).await?;
-                    anyhow::Ok(())
+                    let result = async {
+                        let _permit = chunk_semaphore
+                            .acquire()
+                            .await
+                            .map_err(|_| anyhow::anyhow!("Chunk semaphore closed"))?;
+                        let chunk_res = client
+                            .get(url.as_str())
+                            .header(header::RANGE, format!("bytes={start_byte}-{end_byte}"))
+                            .send()
+                            .await?
+                            .error_for_status()?;
+                        if start_byte > 0 && chunk_res.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                        {
+                            return Err(anyhow::anyhow!(
+                                "Server ignored Range header (HTTP {})",
+                                chunk_res.status()
+                            ));
+                        }
+                        let bytes = chunk_res.bytes().await?.to_vec();
+                        if bytes.len() as u64 != expected_len {
+                            return Err(anyhow::anyhow!(
+                                "Unexpected chunk size: got {} bytes, expected {expected_len}",
+                                bytes.len()
+                            ));
+                        }
+                        anyhow::Ok((start_byte, bytes))
+                    }
+                    .await;
+
+                    let _ = tx.send(result).await;
                 });
+
+                start_byte += chunk_size;
             }
 
             drop(tx);
 
-            let mut ffmpeg = Command::new(ffmpeg.as_os_str())
+            let mut ffmpeg_cmd = Command::new(ffmpeg.as_os_str())
                 .arg("-i")
                 .arg("pipe:0") // input from stdin
                 .arg("-c:a")
                 .arg("libmp3lame")
                 .arg("-q:a")
                 .arg("2")
+                .arg("-write_id3v2")
+                .arg("0")
                 .arg("-f")
                 .arg("mp3")
                 .arg("pipe:1") // output to stdout
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
                 .spawn()?;
 
-            let mut ffmpeg_stdin = ffmpeg.stdin.take().expect("Failed to open stdin");
-            let mut ffmpeg_stdout = ffmpeg.stdout.take().expect("Failed to open stdin");
+            let mut ffmpeg_stdin = ffmpeg_cmd.stdin.take().expect("Failed to open stdin");
+            let mut ffmpeg_stdout = ffmpeg_cmd.stdout.take().expect("Failed to open stdout");
 
-            let track_path =
-                get_base_dir().join(format!("{} - {}.mp3", track.name, track.artists[0].name));
+            let track_path = get_base_dir().join(format!("{file_stem}.mp3"));
             let mut file = File::create(&track_path).await?;
-            let mut id3_headers = build_metadata(mode, &track).await.unwrap();
-            id3_headers.add_frame(id3::frame::ExtendedText {
-                description: "TotalBytes".into(),
-                value: total_size.to_string(),
-            });
-            let mut id3_bytes = Vec::new();
-            id3_headers.write_to(&mut id3_bytes, id3::Version::Id3v23)?;
-            file.write_all(&id3_bytes).await?;
 
-            tokio::spawn(async move {
-                tokio::io::copy(&mut ffmpeg_stdout, &mut file).await.ok();
+            let copy_handle = tokio::spawn(async move {
+                tokio::io::copy(&mut ffmpeg_stdout, &mut file).await?;
+                file.flush().await?;
+                anyhow::Ok(())
             });
 
-            let mut next_offset = 0usize;
+            let mut next_offset: u64 = 0;
 
-            while let Some((start, chunk)) = rx.recv().await {
-                pb.inc(chunk.len() as u64);
-                chunk_map.insert(start, chunk);
+            let transfer_result: anyhow::Result<()> = async {
+                while let Some(msg) = rx.recv().await {
+                    let (start, chunk) = msg?;
+                    pb.inc(chunk.len() as u64);
+                    chunk_map.insert(start, chunk);
 
-                while let Some(data) = chunk_map.remove(&next_offset) {
-                    ffmpeg_stdin.write_all(&data).await?;
-                    next_offset += data.len();
+                    while let Some(data) = chunk_map.remove(&next_offset) {
+                        ffmpeg_stdin.write_all(&data).await?;
+                        next_offset += data.len() as u64;
+                    }
                 }
+
+                if next_offset != total_size {
+                    return Err(anyhow::anyhow!(
+                        "Incomplete download: received {next_offset} of {total_size} bytes"
+                    ));
+                }
+
+                ffmpeg_stdin.shutdown().await?;
+                drop(ffmpeg_stdin);
+
+                copy_handle
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Output copy task panicked: {e}"))??;
+                let status = ffmpeg_cmd.wait().await?;
+                if !status.success() {
+                    return Err(anyhow::anyhow!("ffmpeg exited with status: {status}"));
+                }
+
+                let mut id3_headers = build_metadata(&client, mode, &track, &file_stem).await?;
+                id3_headers.add_frame(id3::frame::ExtendedText {
+                    description: "TotalBytes".into(),
+                    value: total_size.to_string(),
+                });
+                let tag_path = track_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    id3_headers.write_to_path(&tag_path, id3::Version::Id3v23)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("Metadata writer task panicked: {e}"))??;
+
+                anyhow::Ok(())
             }
-            ffmpeg_stdin.shutdown().await?;
+            .await;
+
             pb.finish_and_clear();
             {
                 mp.lock().await.remove(&pb);
             }
-            anyhow::Ok(())
+
+            if transfer_result.is_err() {
+                let _ = tokio::fs::remove_file(&track_path).await;
+            }
+            transfer_result
         });
         handles.push(handle);
     }
@@ -145,13 +226,27 @@ pub async fn download_tracks(
         }
     }
     if !errors.is_empty() {
+        for err in &errors {
+            eprintln!("Download error: {err:#}");
+        }
         return Err(anyhow::anyhow!("{} downloads failed", errors.len()));
     }
     anyhow::Ok(())
 }
 
-async fn build_metadata(mode: Mode, track: &Track) -> anyhow::Result<Tag> {
+async fn build_metadata(
+    client: &reqwest::Client,
+    mode: Mode,
+    track: &Track,
+    file_stem: &str,
+) -> anyhow::Result<Tag> {
     let mut tag = Tag::new();
+    let artist_name = track
+        .artists
+        .first()
+        .map(|a| a.name.as_str())
+        .unwrap_or("Unknown Artist");
+
     tag.set_title(&*track.name);
     tag.set_artist(
         &*track
@@ -165,7 +260,7 @@ async fn build_metadata(mode: Mode, track: &Track) -> anyhow::Result<Tag> {
         "TLEN",
         id3::Content::Text(track.duration_ms.to_string()),
     ));
-    tag.set_album_artist(&*track.artists[0].name);
+    tag.set_album_artist(artist_name);
     tag.set_album(&*track.album_name);
     tag.set_track(track.track_number);
 
@@ -174,7 +269,7 @@ async fn build_metadata(mode: Mode, track: &Track) -> anyhow::Result<Tag> {
         .as_deref()
         .unwrap_or("https://upload.wikimedia.org/wikipedia/commons/a/a3/Image-not-found.png");
 
-    let image_response = reqwest::get(cover_url).await?;
+    let image_response = client.get(cover_url).send().await?.error_for_status()?;
     let cover_mime_type = match image_response.headers().get(CONTENT_TYPE) {
         Some(header_value) => header_value.to_str()?.to_owned(),
         None => "image/jpeg".to_owned(), // fallback if header missing
@@ -204,13 +299,10 @@ async fn build_metadata(mode: Mode, track: &Track) -> anyhow::Result<Tag> {
             .next()
             .unwrap_or("jpeg"); // final fallback
 
-        let cover_path = base_path.join(format!(
-            "{} - {}.{}",
-            track.name, track.artists[0].name, extension
-        ));
+        let cover_path = base_path.join(format!("{file_stem}.{extension}"));
 
-        let mut cover_file = File::create(cover_path).await.unwrap();
-        cover_file.write_all(&cover_bytes).await.unwrap();
+        let mut cover_file = File::create(cover_path).await?;
+        cover_file.write_all(&cover_bytes).await?;
     }
 
     for artist in &track.artists {
@@ -221,11 +313,14 @@ async fn build_metadata(mode: Mode, track: &Track) -> anyhow::Result<Tag> {
     }
 
     // todo!(): SWITCH TO SPOTIFY'S LYDICS.
-    if let Ok(lyrics) = reqwest::get(format!(
-        "https://lrclib.net/api/get?track_name={}&artist_name={}",
-        track.name, track.artists[0].name
-    ))
-    .await
+    if let Ok(lyrics) = client
+        .get("https://lrclib.net/api/get")
+        .query(&[
+            ("track_name", track.name.as_str()),
+            ("artist_name", artist_name),
+        ])
+        .send()
+        .await
         && lyrics.status().is_success()
         && let Ok(song) = lyrics.json::<LrclibResponse>().await
     {
@@ -238,10 +333,9 @@ async fn build_metadata(mode: Mode, track: &Track) -> anyhow::Result<Tag> {
         if let Some(plain_lyrics) = unsync {
             if let Mode::Separate | Mode::Both = mode {
                 let lrc = format!("[00:00.00]{plain_lyrics}");
-                let path =
-                    base_path.join(format!("{} - {}.lrc", track.name, track.artists[0].name));
-                let mut file = File::create(path).await.unwrap();
-                file.write_all(lrc.as_bytes()).await.unwrap();
+                let path = base_path.join(format!("{file_stem}.lrc"));
+                let mut file = File::create(path).await?;
+                file.write_all(lrc.as_bytes()).await?;
             }
 
             if let Mode::Embedded | Mode::Both = mode {
@@ -255,10 +349,9 @@ async fn build_metadata(mode: Mode, track: &Track) -> anyhow::Result<Tag> {
 
         if let Some(lrc) = sync {
             if let Mode::Separate | Mode::Both = mode {
-                let path =
-                    base_path.join(format!("{} - {}.lrc", track.name, track.artists[0].name));
-                let mut file = File::create(path).await.unwrap();
-                file.write_all(lrc.as_bytes()).await.unwrap();
+                let path = base_path.join(format!("{file_stem}.lrc"));
+                let mut file = File::create(path).await?;
+                file.write_all(lrc.as_bytes()).await?;
             }
 
             if let Mode::Embedded | Mode::Both = mode {
@@ -288,25 +381,41 @@ struct LrclibResponse {
 fn parse_lrc(lrc: &str) -> Vec<(u32, String)> {
     let mut result = Vec::new();
     for line in lrc.lines() {
-        // let line = line.trim_start_matches('\u{feff}');
-        let start = line.find('[').unwrap_or(0) + 1;
-        if let Some(end) = line.find(']') {
-            let time = &line[start..end];
-            let text = line[end + 1..].to_string();
+        let Some(open) = line.find('[') else {
+            continue;
+        };
+        let Some(rel_close) = line[open + 1..].find(']') else {
+            continue;
+        };
+        let time = &line[open + 1..open + 1 + rel_close];
+        let text = line[open + 1 + rel_close + 1..].to_string();
 
-            let parts: Vec<&str> = time.split(':').collect();
-            if parts.len() == 2 {
-                let min: u32 = parts[0].parse().unwrap_or(0);
-                let sec_parts: Vec<&str> = parts[1].split('.').collect();
+        let Some((min_str, sec_part)) = time.split_once(':') else {
+            continue;
+        };
+        let Ok(min) = min_str.parse::<u32>() else {
+            continue;
+        };
 
-                let sec: u32 = sec_parts[0].parse().unwrap_or(0);
-                let ms: u32 = sec_parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let (sec_str, frac_str) = sec_part.split_once('.').unwrap_or((sec_part, ""));
+        let Ok(sec) = sec_str.parse::<u32>() else {
+            continue;
+        };
 
-                let timestamp = min * 60000 + sec * 1000 + ms * 10;
-
-                result.push((timestamp, text));
+        let ms: u32 = if frac_str.is_empty() {
+            0
+        } else if !frac_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        } else {
+            match frac_str.len() {
+                1 => frac_str.parse::<u32>().unwrap_or(0) * 100,
+                2 => frac_str.parse::<u32>().unwrap_or(0) * 10,
+                _ => frac_str[..3].parse::<u32>().unwrap_or(0),
             }
-        }
+        };
+
+        let timestamp = min * 60_000 + sec * 1_000 + ms;
+        result.push((timestamp, text));
     }
     result
 }
